@@ -5,6 +5,7 @@ import secrets
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlparse
 
 from flask import (
     Flask, render_template, request, redirect, url_for,
@@ -19,11 +20,18 @@ def get_default_db_path():
         return "/data/cloudstore.db"
     return str(Path(__file__).resolve().parent / "cloudstore.db")
 
-SECRET_KEY = os.environ.get("SECRET_KEY", "cloudstore-secret-ganti-di-produksi-2026")
+SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_hex(32)
+    logging.warning(
+        "SECRET_KEY belum diset. Menggunakan secret sementara. "
+        "Set SECRET_KEY di environment untuk produksi."
+    )
+
 DATABASE_PATH = os.environ.get("DATABASE_PATH", get_default_db_path())
 TOTAL_CAPACITY_GB = float(os.environ.get("TOTAL_CAPACITY_GB", "1000"))
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@cloudstore.local")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "admin123")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 TRUENAS_API_URL = os.environ.get("TRUENAS_API_URL", "").rstrip("/")
 TRUENAS_API_KEY = os.environ.get("TRUENAS_API_KEY", "")
 TRUENAS_SIMULATION = os.environ.get("TRUENAS_SIMULATION", "true").lower() == "true"
@@ -211,7 +219,6 @@ class TrueNASIntegration:
 
         dataset_id = dataset_name.replace("/", "%2F")
         try:
-            # Cek apakah dataset sudah ada
             exists = False
             try:
                 self._request("GET", f"/pool/dataset/id/{dataset_id}")
@@ -446,14 +453,25 @@ TEMPLATES["register.html"] = """{% extends "base.html" %}
 {% block content %}
 <div class="auth-box">
   <h3>Daftar Akun Baru</h3>
+  <p style="text-align:center;font-size:13px;color:#94a3b8;margin-bottom:16px">
+    Daftar untuk melanjutkan penyewaan paket yang Anda pilih.
+  </p>
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="next" value="{{ next_url }}">
     <input name="nama" class="form-control" placeholder="Nama lengkap" required>
     <input name="email" type="email" class="form-control" placeholder="Email" required>
     <input name="password" type="password" class="form-control" placeholder="Password (min 6 karakter)" required>
     <button class="btn">Daftar</button>
   </form>
-  <p style="text-align:center;margin-top:14px;font-size:13px;color:#94a3b8">Sudah punya akun? <a href="{{ url_for('login') }}" style="color:#38bdf8">Login</a></p>
+  <p style="text-align:center;margin-top:14px;font-size:13px;color:#94a3b8">
+    Sudah punya akun?
+    {% if next_url %}
+      <a href="{{ url_for('login', next=next_url) }}" style="color:#38bdf8">Login</a>
+    {% else %}
+      <a href="{{ url_for('login') }}" style="color:#38bdf8">Login</a>
+    {% endif %}
+  </p>
 </div>
 {% endblock %}"""
 
@@ -465,11 +483,19 @@ TEMPLATES["login.html"] = """{% extends "base.html" %}
   <h3>Login Pelanggan</h3>
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="next" value="{{ next_url }}">
     <input name="email" type="email" class="form-control" placeholder="Email" required>
     <input name="password" type="password" class="form-control" placeholder="Password" required>
     <button class="btn">Login</button>
   </form>
-  <p style="text-align:center;margin-top:14px;font-size:13px;color:#94a3b8">Belum punya akun? <a href="{{ url_for('register') }}" style="color:#38bdf8">Daftar</a></p>
+  <p style="text-align:center;margin-top:14px;font-size:13px;color:#94a3b8">
+    Belum punya akun?
+    {% if next_url %}
+      <a href="{{ url_for('register', next=next_url) }}" style="color:#38bdf8">Daftar</a>
+    {% else %}
+      <a href="{{ url_for('register') }}" style="color:#38bdf8">Daftar</a>
+    {% endif %}
+  </p>
   <p style="text-align:center;margin-top:8px;font-size:13px"><a href="{{ url_for('admin_login') }}" style="color:#fcd34d">Login sebagai Admin</a></p>
 </div>
 {% endblock %}"""
@@ -486,7 +512,9 @@ TEMPLATES["admin_login.html"] = """{% extends "base.html" %}
     <input name="password" type="password" class="form-control" placeholder="Password Admin" required>
     <button class="btn btn-warning">Login Admin</button>
   </form>
-  <p style="text-align:center;margin-top:14px;font-size:12px;color:#94a3b8">Default: admin@cloudstore.local / admin123</p>
+  <p style="text-align:center;margin-top:14px;font-size:12px;color:#94a3b8">
+    Gunakan kredensial administrator yang telah dikonfigurasi melalui environment.
+  </p>
 </div>
 {% endblock %}"""
 
@@ -741,6 +769,12 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.jinja_env.loader = DictLoader(TEMPLATES)
 
 init_database(DATABASE_PATH, TOTAL_CAPACITY_GB, ADMIN_EMAIL, ADMIN_PASSWORD)
+if not ADMIN_PASSWORD:
+    logging.warning(
+        "ADMIN_PASSWORD belum diset. Jika akun admin belum ada di database, "
+        "akun admin baru tidak akan dibuat."
+    )
+
 truenas = TrueNASIntegration()
 
 # ================= CSRF HELPERS =================
@@ -775,6 +809,26 @@ def get_user_total_allocated(db, user_id):
         (user_id,)
     ).fetchone()
     return row["s"] if row else 0
+
+# ================= SAFE REDIRECT =================
+def get_safe_next(target):
+    """
+    Mengembalikan URL lokal yang aman, atau string kosong.
+    Mencegah open redirect: hanya path relatif yang diawali '/' dan bukan '//'.
+    """
+    if not target:
+        return ""
+    target = target.strip()
+    if not target.startswith("/") or target.startswith("//"):
+        return ""
+    parsed = urlparse(target)
+    if parsed.scheme or parsed.netloc:
+        return ""
+    return target
+
+def safe_next_url(target, fallback):
+    safe = get_safe_next(target)
+    return safe if safe else fallback
 
 # ================= AUTH DECORATORS =================
 def login_required(f):
@@ -837,45 +891,76 @@ def packages_page():
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    next_url = get_safe_next(request.args.get("next"))
+
     if "user_id" in session:
-        return redirect(url_for("dashboard"))
+        fallback = url_for("admin_dashboard") if session.get("role") == "admin" else url_for("dashboard")
+        return redirect(safe_next_url(next_url, fallback))
+
     if request.method == "POST":
+        next_url = get_safe_next(request.form.get("next"))
         nama = (request.form.get("nama") or "").strip()
         email = (request.form.get("email") or "").strip().lower()
         pw = request.form.get("password") or ""
+
         if len(nama) < 2 or "@" not in email or len(pw) < 6:
             flash("Data tidak valid. Password minimal 6 karakter.", "danger")
-            return render_template("register.html")
+            return render_template("register.html", next_url=next_url)
+
         db = get_db()
         if db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
-            flash("Email sudah terdaftar.", "danger")
-            return render_template("register.html")
-        db.execute(
+            flash("Email sudah terdaftar. Silakan login dengan akun tersebut.", "danger")
+            return render_template("register.html", next_url=next_url)
+
+        cur = db.execute(
             "INSERT INTO users (nama, email, password_hash, role) VALUES (?,?,?,?)",
             (nama, email, generate_password_hash(pw), "user")
         )
-        flash("Registrasi berhasil. Silakan login.", "success")
-        return redirect(url_for("login"))
-    return render_template("register.html")
+        user_id = cur.lastrowid
+
+        # Auto-login setelah registrasi berhasil
+        session.update(
+            user_id=user_id,
+            nama=nama,
+            email=email,
+            role="user"
+        )
+        flash("Registrasi berhasil. Anda telah masuk dan siap melanjutkan penyewaan.", "success")
+        return redirect(safe_next_url(next_url, url_for("dashboard")))
+
+    return render_template("register.html", next_url=next_url)
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    next_url = get_safe_next(request.args.get("next"))
+
     if "user_id" in session:
-        return redirect(url_for("dashboard"))
+        fallback = url_for("admin_dashboard") if session.get("role") == "admin" else url_for("dashboard")
+        return redirect(safe_next_url(next_url, fallback))
+
     if request.method == "POST":
+        next_url = get_safe_next(request.form.get("next"))
         email = (request.form.get("email") or "").strip().lower()
         pw = request.form.get("password") or ""
         db = get_db()
         user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
         if not user or not check_password_hash(user["password_hash"], pw):
             flash("Email atau password salah.", "danger")
-            return render_template("login.html")
-        session.update(user_id=user["id"], nama=user["nama"],
-                       email=user["email"], role=user["role"])
+            return render_template("login.html", next_url=next_url)
+
+        session.update(
+            user_id=user["id"],
+            nama=user["nama"],
+            email=user["email"],
+            role=user["role"]
+        )
+
         if user["role"] == "admin":
             return redirect(url_for("admin_dashboard"))
-        return redirect(url_for("dashboard"))
-    return render_template("login.html")
+
+        return redirect(safe_next_url(next_url, url_for("dashboard")))
+
+    return render_template("login.html", next_url=next_url)
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -887,8 +972,12 @@ def admin_login():
         if not user or not check_password_hash(user["password_hash"], pw):
             flash("Email atau password admin salah.", "danger")
             return render_template("admin_login.html")
-        session.update(user_id=user["id"], nama=user["nama"],
-                       email=user["email"], role="admin")
+        session.update(
+            user_id=user["id"],
+            nama=user["nama"],
+            email=user["email"],
+            role="admin"
+        )
         return redirect(url_for("admin_dashboard"))
     return render_template("admin_login.html")
 
@@ -899,15 +988,22 @@ def logout():
     return redirect(url_for("index"))
 
 @app.route("/checkout/<int:package_id>", methods=["GET", "POST"])
-@login_required
 def checkout(package_id):
+    # Jika belum login, arahkan ke registrasi dengan menyimpan paket yang dipilih.
+    if "user_id" not in session:
+        next_url = url_for("checkout", package_id=package_id)
+        flash("Silakan daftar atau login terlebih dahulu untuk melanjutkan penyewaan paket.", "warning")
+        return redirect(url_for("register", next=next_url))
+
     db = get_db()
     pkg = db.execute(
         "SELECT * FROM packages WHERE id=? AND status='aktif'", (package_id,)
     ).fetchone()
     if not pkg:
         abort(404)
+
     cap = get_capacity()
+
     if request.method == "POST":
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -924,6 +1020,7 @@ def checkout(package_id):
             flash(f"Gagal membuat transaksi: {e}", "danger")
             return redirect(url_for("packages_page"))
         return redirect(url_for("payment_success", tx_id=tx_id))
+
     return render_template("checkout.html", package=pkg, capacity=cap)
 
 @app.route("/payment/success/<int:tx_id>")
@@ -1137,8 +1234,7 @@ def admin_truenas_test():
         flash(f"TrueNAS Gagal: {res['message']}", "danger")
     return redirect(url_for("admin_dashboard"))
 
-# ================= ERROR HANDLERS =================
-@app.errorhandler(400)
+# ================= ERROR HANDLERS =================@app.errorhandler(400)
 def bad_request(e):
     return render_template("base.html",
                            error_message=f"Permintaan tidak valid (400): {e.description}"), 400
